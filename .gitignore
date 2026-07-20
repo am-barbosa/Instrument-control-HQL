@@ -1,6 +1,16 @@
-
-*.asv
-*.asv
+# MATLAB autosave / temp
 *.asv
 *.DS_Store
-MyDaq_*.mlapp
+
+# Per-machine settings (differ on every PC — not shared)
+Local/
+
+# Editor / tool config
+.obsidian/
+.claude/
+
+# Large binaries (link in README instead of committing)
+*.pdf
+
+# Moku MATLAB API — external dependency, installed separately (not vendored here)
+moku-MATLAB/

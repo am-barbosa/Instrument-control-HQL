@@ -29,7 +29,7 @@ classdef MyZiRingdown < MyZiLockIn & MyDataSource & MyGuiCont
         trig_threshold = 1e-3 % V  
         
         % Duration of the recorded ringdown
-        record_time = 1 % (s)
+        record_time = 3600 % (s)
         
         % If enable_acq is true, then the drive is on and the acquisition 
         % of record is triggered when signal exceeds trig_threshold
@@ -39,14 +39,42 @@ classdef MyZiRingdown < MyZiLockIn & MyDataSource & MyGuiCont
         enable_aux_out = false % If auxiliary output is applied
         
         % time during which the output is in aux_out_on_lev state
-        aux_out_on_t = 1 % (s)
+        aux_out_on_t = 5 % (s)
         
         % time during which the output is in aux_out_off_lev state
-        aux_out_off_t = 1 % (s)
+        aux_out_off_t = 120 % (s)
         
-        aux_out_on_lev = 1 % (V), output trigger on level
+        aux_out_on_lev = 5 % (V), output trigger on level
         aux_out_off_lev = 0 % (V), output trigger off level
-        
+
+        % Optional second MFLI aux channel mirroring aux_out, wired to
+        % Moku:Go input as a hardware timing record
+        enable_aux_out_2 = false
+        aux_out_2 = 2   % MFLI AUX channel number (1-indexed)
+
+        % Handle to MokuPIDController. If set, PID channel 1 is frozen
+        % (control matrix set to 0) while the shutter is closed and
+        % restored to [moku_ctrl_gain1, moku_ctrl_gain2] when it reopens.
+        % On unfreeze the integrator state is reset via set_defaults() and
+        % PID params are reapplied from the properties below.
+        MokuPid = []
+        moku_ctrl_gain1 = -1   % input_gain1 when PID is active
+        moku_ctrl_gain2 = 0    % input_gain2 when PID is active (unused)
+
+        % Handle to GuiMokuPid. If set, PID parameters are read directly
+        % from the GUI fields on each unfreeze, so changes made via Apply
+        % are always picked up without any manual sync.
+        MokuPidGui = []
+
+        % Soft-start parameters for gated ringdown acquisition.
+        % These are the fallback values used when no GuiMokuPid is attached;
+        % when a GUI is attached its Gated Ringdown Settings fields take
+        % precedence. Set moku_acq_duration = 0 to disable the soft start.
+        moku_acq_prop_gain_dB   = -20   % P gain during acquisition (dB)
+        moku_acq_int_crossover  = 50    % I crossover during acquisition (Hz)
+        moku_acq_int_saturation = 10    % I saturation during acquisition (dB)
+        moku_acq_duration       = 0.5   % Duration of acquisition phase (s)
+
         % Average the trace over n points to reduce amount of stored data
         % while keeping the demodulator bandwidth large
         downsample_n = 1 
@@ -99,9 +127,15 @@ classdef MyZiRingdown < MyZiLockIn & MyDataSource & MyGuiCont
         
         % Margin for adaptive oscillator frequency adjustment - oscillator
         % follows the signal if the dispersion of frequency in the
-        % demodulator band is below ad_osc_margin times the demodulation 
-        % bandwidth (under the condition that adaptive_meas_osc=true) 
+        % demodulator band is below ad_osc_margin times the demodulation
+        % bandwidth (under the condition that adaptive_meas_osc=true)
         ad_osc_margin = 0.1
+
+        % If true, attempt to connect to the Moku:Go PID at moku_ip during
+        % construction and launch GuiMokuPid. Failure only issues a warning
+        % so the ringdown class remains usable without the Moku.
+        auto_connect_moku = true
+        moku_ip = '129.16.116.31'
     end
     
     % Internal variables
@@ -142,10 +176,12 @@ classdef MyZiRingdown < MyZiLockIn & MyDataSource & MyGuiCont
     % Keeping handle objects fully private is the only way to restrict set
     % access to their properties
     properties (Access = private)
-        PollTimer 
-        
+        PollTimer
+
         AuxOutOffTimer   % Timer responsible for switching the aux out off
         AuxOutOnTimer    % Timer responsible for switching the aux out on
+
+        MokuSoftStartTimer   % One-shot timer: restores steady-state PID params after acquisition phase
         
         % Demodulator samples z(t) stored to continuously calculate
         % spectrum, the values of z are complex here, z=x+iy. 
@@ -155,7 +191,7 @@ classdef MyZiRingdown < MyZiLockIn & MyDataSource & MyGuiCont
         AvgTrace % MyAvgTrace object used for averaging ringdowns
         
         % Buffers for the acquisition of ringdown trace
-        ts_buff 
+        ts_buff
         r_sq_buff
     end
     
@@ -185,7 +221,7 @@ classdef MyZiRingdown < MyZiLockIn & MyDataSource & MyGuiCont
                 'unit_x','Hz',...
                 'name_y','PSD',...
                 'unit_y','V^2/Hz');
-            
+
             this.AvgTrace = MyAvgTrace();
             
             % Set up the poll timer. Using a timer for anyncronous
@@ -223,8 +259,39 @@ classdef MyZiRingdown < MyZiLockIn & MyDataSource & MyGuiCont
                 this.demod-1);
             
             createCommandList(this);
+
+            % Optional Moku:Go PID auto-connect. Any failure leaves
+            % MokuPid/MokuPidGui empty; the gated-ringdown callbacks
+            % already guard on isempty(this.MokuPid).
+            if this.auto_connect_moku
+                try
+                    m = MokuPIDController(this.moku_ip, force_connect=true);
+                    m.set_control_matrix(1, ...
+                        this.moku_ctrl_gain1, this.moku_ctrl_gain2);
+                    m.enable_input(1, true);
+                    m.enable_output(1, true, true);
+                    this.MokuPid = m;
+
+                    PidGui = GuiMokuPid();
+                    PidGui.moku_ip   = this.moku_ip;
+                    PidGui.CtrlGain1 = this.moku_ctrl_gain1;
+                    PidGui.MokuPid   = m;
+                    PidGui.Ringdown  = this;
+                    this.MokuPidGui  = PidGui;
+
+                    disp(['Moku:Go PID connected at ' this.moku_ip ...
+                        ' and attached to MyZiRingdown.']);
+                catch ME
+                    warning(['Moku:Go auto-connect failed (%s). ' ...
+                        'Continuing without Moku. Run ' ...
+                        'startup_gated_ringdown.m manually to retry.'], ...
+                        ME.message);
+                    this.MokuPid    = [];
+                    this.MokuPidGui = [];
+                end
+            end
         end
-        
+
         function delete(this)
             
             % delete function should never throw errors, so protect
@@ -256,6 +323,33 @@ classdef MyZiRingdown < MyZiLockIn & MyDataSource & MyGuiCont
                 delete(this.AuxOutOnTimer);
             catch
                 warning('Could not stop and delete AuxOutOn timer.')
+            end
+
+            try
+                if ~isempty(this.MokuSoftStartTimer) && ...
+                        isvalid(this.MokuSoftStartTimer)
+                    stop(this.MokuSoftStartTimer);
+                    delete(this.MokuSoftStartTimer);
+                end
+            catch
+                warning('Could not stop and delete MokuSoftStart timer.')
+            end
+
+            try
+                if ~isempty(this.MokuPidGui) && isvalid(this.MokuPidGui)
+                    delete(this.MokuPidGui);
+                end
+            catch
+                warning('Could not delete GuiMokuPid.')
+            end
+
+            try
+                if ~isempty(this.MokuPid) && isvalid(this.MokuPid)
+                    this.MokuPid.relinquish_ownership();
+                end
+            catch ME
+                warning('Could not relinquish Moku:Go ownership: %s', ...
+                    ME.message);
             end
         end
         
@@ -428,7 +522,7 @@ classdef MyZiRingdown < MyZiLockIn & MyDataSource & MyGuiCont
                         start(this.AuxOutOnTimer)
                     end
 
-                    % Clear trace 
+                    % Clear traces
                     clearData(this.Trace);
 
                     notify(this, 'RecordingStarted');
@@ -458,26 +552,55 @@ classdef MyZiRingdown < MyZiLockIn & MyDataSource & MyGuiCont
                 this.aux_out_on = true;
                 this.current_osc = this.drive_osc;
 
+                % Restore Moku:Go PID to steady-state parameters and
+                % re-enable input. The aux timers are stopped so
+                % auxOutOnTimerCallback will not be called; we restore
+                % directly here using the PID Parameters GUI values.
+                this.restoreMokuSteadyStateGain();
+
                 % Do trace averaging. If the new data length is not of 
                 % the same size as the length of the existing data 
                 % (which should happen only when the record period was
                 % changed during recording or when recording was 
                 % manually stopped), truncate to the minimum length
-                if ~isempty(this.AvgTrace.x) && ...
-                        (length(this.AvgTrace.y)~=length(this.Trace.y))
+                % Average a COPY of the record so that the individual
+                % ringdown (this.Trace) is kept and saved exactly as
+                % acquired; only this copy is reshaped onto the averaging
+                % grid.
+                AvgInput = copy(this.Trace);
 
-                    l = min(length(this.AvgTrace.y), ...
-                        length(this.Trace.y));
+                if ~isempty(this.AvgTrace.x)
 
-                    this.AvgTrace.y = this.AvgTrace.y(1:l);
-                    this.AvgTrace.x = this.AvgTrace.x(1:l);
-                    this.Trace.y = this.Trace.y(1:l);
-                    this.Trace.x = this.Trace.x(1:l);
+                    % Truncate to a common length only if the records
+                    % genuinely differ in size (e.g. record_time was
+                    % changed mid-run or recording was stopped early).
+                    % Only the running average and the copy are shortened.
+                    if length(this.AvgTrace.y) ~= length(AvgInput.y)
 
-                    disp('Ringdown record was truncated')
+                        l = min(length(this.AvgTrace.y), ...
+                            length(AvgInput.y));
+
+                        this.AvgTrace.y = this.AvgTrace.y(1:l);
+                        this.AvgTrace.x = this.AvgTrace.x(1:l);
+                        AvgInput.y = AvgInput.y(1:l);
+                        AvgInput.x = AvgInput.x(1:l);
+
+                        disp('Ringdown record was truncated')
+                    end
+
+                    % Align the copy onto the average's reference time
+                    % axis. Ringdown timestamps are not bit-identical
+                    % between records: the sampling phase relative to the
+                    % device clock shifts by up to one tick (and
+                    % downsampling averages that into slightly different
+                    % values), so without this MyAvgTrace.addAverage sees a
+                    % "different" x vector, resets avg_count to 1 on every
+                    % record and the average never completes. The saved
+                    % individual ringdown keeps its own exact timestamps.
+                    AvgInput.x = this.AvgTrace.x;
                 end
-                
-                avg_compl = addAverage(this.AvgTrace, this.Trace);
+
+                avg_compl = addAverage(this.AvgTrace, AvgInput);
 
                 % Create index tag
                 if this.n_avg > 1
@@ -485,7 +608,7 @@ classdef MyZiRingdown < MyZiLockIn & MyDataSource & MyGuiCont
                 else
                     ind_str = '';
                 end
- 
+
                 traces = {copy(this.Trace)};
                 trace_tags = {ind_str};
                 
@@ -526,40 +649,39 @@ classdef MyZiRingdown < MyZiLockIn & MyDataSource & MyGuiCont
         % The output variable tells if the record is finished.
         function isfin = appendSamplesToTrace(this, DemodSample)
             r_sq = DemodSample.x.^2 + DemodSample.y.^2;
-            
+
             % Subtract the reference time, convert timestamps to seconds
             ts = double(DemodSample.timestamp - this.t0)/this.clockbase;
-            
+
             % Check if recording should be stopped
             isfin = (ts(end) >= this.record_time);
             if isfin
-                
+
                 % Remove excess data points from the new data
-                ind = (ts<this.record_time);
+                ind = (ts < this.record_time);
                 ts = ts(ind);
                 r_sq = r_sq(ind);
             end
-            
-            % Add new data to the averaging buffer
+
+            % Add new data to the averaging buffers
             this.r_sq_buff = [this.r_sq_buff; r_sq(:)];
             this.ts_buff = [this.ts_buff; ts(:)];
-            
+
             n = floor(length(this.r_sq_buff)/this.downsample_n);
-            
+
             % Average over downsample_n consecutive points
             new_r_sq = mean(reshape(this.r_sq_buff(1:n*this.downsample_n), ...
                 [this.downsample_n, n]), 1);
             new_ts = mean(reshape(this.ts_buff(1:n*this.downsample_n), ...
                 [this.downsample_n, n]), 1);
-            
+
             % Append the new downsampled data to the trace
             this.Trace.x = [this.Trace.x; new_ts(:)];
             this.Trace.y = [this.Trace.y; sqrt(new_r_sq(:))];
-            
-            % Recording can be manually stopped by setting
-            % enable_acq=false
+
+            % Recording can be manually stopped by setting enable_acq=false
             isfin = isfin || ~this.enable_acq;
-            
+
             % Reset the averaging buffers
             if isfin
                 this.r_sq_buff = [];
@@ -623,6 +745,46 @@ classdef MyZiRingdown < MyZiLockIn & MyDataSource & MyGuiCont
             end
         end
         
+        % Snap the drive oscillator frequency onto the mechanical peak
+        % currently visible in the demodulator spectrum, so that the PLL
+        % starts within its capture range. While driving, the driven
+        % response sits at DC (0 Hz) in the demod spectrum and the
+        % mechanical (Brownian) peak sits at the detuning offset
+        % f_mode - f_drive; we therefore locate the peak by argmax with a
+        % small dead-band around DC (to reject the drive feedthrough),
+        % rather than by the power-weighted centroid used in calcfreq.
+        % Returns the absolute peak frequency (Hz), or [] if no spectrum
+        % is available yet.
+        function f = centerDriveOnPeak(this)
+            y = this.DemodSpectrum.y;
+            x = this.DemodSpectrum.x;
+            if isempty(y) || all(isnan(y))
+                warning(['No demodulator spectrum available yet. ', ...
+                    'Apply some drive near the mode first.']);
+                f = [];
+                return
+            end
+
+            % Ignore the drive feedthrough within a couple of FFT bins of
+            % DC so the argmax lands on the mechanical peak
+            dead = 2*this.fft_rbw;
+            m = abs(x) > dead;
+            if ~any(m)
+                m = true(size(x));
+            end
+            xi = x(m);
+            yi = y(m);
+
+            [~, i] = max(yi);
+
+            % Convert the baseband offset to absolute frequency by adding
+            % the demodulation (oscillator) frequency
+            f = xi(i) + mean(this.DemodRecord.osc_freq);
+
+            % Snap the drive onto the mode
+            this.drive_osc_freq = f;
+        end
+
         % Provide restricted access to private AvgTrace
         function resetAveraging(this)
             
@@ -631,11 +793,91 @@ classdef MyZiRingdown < MyZiLockIn & MyDataSource & MyGuiCont
         end
         
         function auxOutOffTimerCallback(this, ~, ~)
-            this.aux_out_on = false;
+            this.aux_out_on = false;   % AUX Out 1 low — shutter closes
+
+            % Mirror on AUX Out 2
+            if this.enable_aux_out_2
+                path2 = sprintf('/%s/auxouts/%i/offset', ...
+                    this.dev_id, this.aux_out_2 - 1);
+                ziDAQ('setDouble', path2, this.aux_out_off_lev);
+            end
+
+            % Cancel any pending soft-start timer — shutter closed before
+            % the acquisition phase ended.
+            if ~isempty(this.MokuSoftStartTimer) && isvalid(this.MokuSoftStartTimer)
+                stop(this.MokuSoftStartTimer);
+                delete(this.MokuSoftStartTimer);
+                this.MokuSoftStartTimer = [];
+            end
+
+            % Freeze Moku:Go PID: zero control matrix to prevent
+            % integrator windup while the interferometer signal is absent
+            if ~isempty(this.MokuPid) && isvalid(this.MokuPid)
+                try
+                    this.MokuPid.set_control_matrix(1, 0, 0);
+                catch ME
+                    warning('Could not freeze Moku:Go PID: %s', ME.message);
+                end
+            end
         end
-        
+
         function auxOutOnTimerCallback(this, ~, ~)
-            this.aux_out_on = true;
+            this.aux_out_on = true;    % AUX Out 1 high — shutter opens
+
+            % Mirror on AUX Out 2
+            if this.enable_aux_out_2
+                path2 = sprintf('/%s/auxouts/%i/offset', ...
+                    this.dev_id, this.aux_out_2 - 1);
+                ziDAQ('setDouble', path2, this.aux_out_on_lev);
+            end
+
+            % Restore Moku:Go PID: re-enable input, keeping the integrator
+            % value that was held during the dark period (sample-and-hold).
+            % Apply acquisition (Gated Ringdown) params first; a one-shot
+            % timer restores steady-state params after moku_acq_duration s.
+            if ~isempty(this.MokuPid) && isvalid(this.MokuPid)
+                try
+                    % Read acquisition params from GUI if available,
+                    % otherwise fall back to object properties.
+                    if ~isempty(this.MokuPidGui) && isvalid(this.MokuPidGui)
+                        acq_p   = this.MokuPidGui.AcqPropGainField.Value;
+                        acq_ic  = this.MokuPidGui.AcqIntFreqField.Value;
+                        acq_is  = this.MokuPidGui.AcqIntSatField.Value;
+                        acq_dur = this.MokuPidGui.AcqDurationField.Value;
+                    else
+                        acq_p   = this.moku_acq_prop_gain_dB;
+                        acq_ic  = this.moku_acq_int_crossover;
+                        acq_is  = this.moku_acq_int_saturation;
+                        acq_dur = this.moku_acq_duration;
+                    end
+
+                    this.MokuPid.set_by_frequency(1, ...
+                        'prop_gain',      acq_p, ...
+                        'int_crossover',  acq_ic, ...
+                        'int_saturation', acq_is);
+                    this.MokuPid.set_control_matrix(1, ...
+                        this.moku_ctrl_gain1, this.moku_ctrl_gain2);
+
+                    % Start one-shot timer to switch to steady-state params.
+                    if acq_dur > 0
+                        if ~isempty(this.MokuSoftStartTimer) && ...
+                                isvalid(this.MokuSoftStartTimer)
+                            stop(this.MokuSoftStartTimer);
+                            delete(this.MokuSoftStartTimer);
+                        end
+                        t = timer('ExecutionMode', 'singleShot', ...
+                            'StartDelay', acq_dur, ...
+                            'TimerFcn',   @(~,~) MyZiRingdown.softStartTimerFcn(this));
+                        this.MokuSoftStartTimer = t;
+                        start(t);
+                    else
+                        % acq_dur == 0: apply steady-state params immediately
+                        this.restoreMokuSteadyStateGain();
+                    end
+                catch ME
+                    warning('Could not restore Moku:Go PID: %s', ME.message);
+                end
+            end
         end
     end
     
@@ -951,6 +1193,57 @@ classdef MyZiRingdown < MyZiLockIn & MyDataSource & MyGuiCont
         
         function val = get.poll_period(this)
             val = this.PollTimer.Period;
+        end
+    end
+
+    methods (Access = private)
+
+        % Applies steady-state PID params (from GuiMokuPid PID Parameters
+        % section) and cleans up the soft-start timer handle.
+        function restoreMokuSteadyStateGain(this)
+            if ~isempty(this.MokuPid) && isvalid(this.MokuPid)
+                % Restore the steady-state gain. If the requested values are
+                % unrealizable on the Moku:Go (out-of-range coercion, e.g. a
+                % high proportional gain at a high integrator crossover) this
+                % throws; warn but continue, because the control matrix below
+                % MUST still be re-engaged.
+                if ~isempty(this.MokuPidGui) && isvalid(this.MokuPidGui)
+                    try
+                        this.MokuPid.set_by_frequency(1, ...
+                            'prop_gain',      this.MokuPidGui.PropGainField.Value, ...
+                            'int_crossover',  this.MokuPidGui.IntFreqField.Value, ...
+                            'int_saturation', this.MokuPidGui.IntSatField.Value);
+                    catch ME
+                        warning('Could not restore steady-state Moku:Go PID gain: %s', ...
+                            ME.message);
+                    end
+                end
+                % Always re-engage the control matrix so the lock is never
+                % left frozen (control matrix = 0) after the dark period,
+                % even if the gain update above failed.
+                try
+                    this.MokuPid.set_control_matrix(1, ...
+                        this.moku_ctrl_gain1, this.moku_ctrl_gain2);
+                catch ME
+                    warning('Could not restore Moku:Go control matrix: %s', ME.message);
+                end
+            end
+            % Do NOT delete the soft-start timer here. This method runs inside
+            % that timer's own callback (via softStartTimerFcn), and deleting a
+            % timer from within its callback raises the "deleting running timer"
+            % warning. The aux-output callbacks stop-then-delete it on the next
+            % shutter event, and the destructor cleans it up on shutdown.
+        end
+    end
+
+    methods (Static, Access = private)
+
+        % Timer callback wrapper: guards against the object being deleted
+        % before the soft-start timer fires.
+        function softStartTimerFcn(obj)
+            if isvalid(obj)
+                obj.restoreMokuSteadyStateGain();
+            end
         end
     end
 end
